@@ -482,6 +482,8 @@ def _coerce_datetime(ts):
     same way. We convert it to normal datetime so that consumers downstream don't have to deal
     with these quirks.
     """
+    if ts is pd.NaT:
+        return None
     if isinstance(ts, pd.Timestamp):
         return ts.to_pydatetime()
     else:

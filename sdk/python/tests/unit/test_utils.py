@@ -13,14 +13,22 @@ import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import pyarrow
 import pytest
 
+from feast import Entity, FeatureView, Field, FileSource
 from feast.protos.feast.serving.ServingService_pb2 import (
     FieldStatus,
     GetOnlineFeaturesResponse,
 )
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
-from feast.utils import _make_dual_stack_socket, _populate_response_from_feature_data
+from feast.types import Int64
+from feast.utils import (
+    _convert_arrow_fv_to_proto,
+    _make_dual_stack_socket,
+    _populate_response_from_feature_data,
+)
+from feast.value_type import ValueType
 
 
 def _can_bind_ipv6_loopback() -> bool:
@@ -579,3 +587,50 @@ def test_make_dual_stack_socket_is_reachable_on_both_families():
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+class TestConvertArrowFvToProto:
+    """Tests for _convert_arrow_fv_to_proto."""
+
+    def test_null_created_timestamp_is_missing(self):
+        """A null created timestamp must stay None, not become pd.NaT.
+
+        The SQLite online store cannot bind a NaTType, so materialization
+        used to fail when one source row had a null created timestamp.
+        """
+        entity = Entity(
+            name="driver", join_keys=["driver_id"], value_type=ValueType.INT64
+        )
+        source = FileSource(
+            path="driver_stats.parquet",
+            timestamp_field="event_ts",
+            created_timestamp_column="created_ts",
+        )
+        view = FeatureView(
+            name="driver_stats",
+            entities=[entity],
+            schema=[Field(name="trips", dtype=Int64)],
+            source=source,
+        )
+        event_ts = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        table = pyarrow.Table.from_pydict(
+            {
+                "driver_id": [1],
+                "trips": [10],
+                "event_ts": [event_ts],
+                "created_ts": [None],
+            },
+            schema=pyarrow.schema(
+                [
+                    ("driver_id", pyarrow.int64()),
+                    ("trips", pyarrow.int64()),
+                    ("event_ts", pyarrow.timestamp("us", tz="UTC")),
+                    ("created_ts", pyarrow.timestamp("us", tz="UTC")),
+                ]
+            ),
+        )
+
+        rows = _convert_arrow_fv_to_proto(table, view, {"driver_id": ValueType.INT64})
+
+        _, _, _, restored_created_ts = rows[0]
+        assert restored_created_ts is None
